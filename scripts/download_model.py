@@ -32,7 +32,8 @@ if __name__ == "__main__":
         dest = TARGET / name
         if dest.exists() and hashlib.sha256(dest.read_bytes()).hexdigest() == item["Sha256"]:
             continue
-        url = BASE + "files?" + urllib.parse.urlencode({"Revision":REVISION,"FilePath":name})
+        url = ("https://modelscope.cn/models/BAAI/bge-small-zh-v1.5/resolve/"
+               + REVISION + "/" + urllib.parse.quote(name, safe="/"))
         content = fetch(url)
         if hashlib.sha256(content).hexdigest() != item["Sha256"]:
             raise ValueError("Checksum mismatch: " + name)

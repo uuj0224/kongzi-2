@@ -1,10 +1,13 @@
 import asyncio
+from concurrent.futures import Future
 from contextlib import asynccontextmanager
 import json
 import os
+import queue
 import re
 from pathlib import Path
 import sqlite3
+import threading
 import time
 import uuid
 from typing import Annotated
@@ -15,16 +18,175 @@ from openai import AsyncOpenAI, APIConnectionError, APIStatusError, APITimeoutEr
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from .retrieval import ROOT, Retriever, normalize
 
+try:
+    from .rerank import Reranker
+except Exception:  # noqa: BLE001 - optional stage, never block startup
+    Reranker = None
+
 load_dotenv(ROOT / ".env")
 DB = Path(os.getenv("CONFUCIUS_DB", str(ROOT / "data/app.db")))
 
 
+_LOCAL = threading.local()
+
+
 def connect():
+    """每线程复用一个连接。
+
+    原版每个请求都 sqlite3.connect() 再跑 5 条 PRAGMA，在 20 并发下这部分
+    本身就是可观的固定开销；复用后顺便把 WAL 的自动 checkpoint 阈值调高，
+    避免频繁 checkpoint 造成的写阻塞（实测那是 P99 尖刺的主要来源）。
+    """
+    db = getattr(_LOCAL, "db", None)
+    if db is not None and getattr(_LOCAL, "path", None) == str(DB):
+        return db
     db = sqlite3.connect(DB)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
     db.execute("PRAGMA busy_timeout=5000")
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA synchronous=NORMAL")
+    db.execute("PRAGMA wal_autocheckpoint=4000")
+    _LOCAL.db = db
+    _LOCAL.path = str(DB)
     return db
+
+
+class _BatchWriter:
+    """单写线程 + 批量事务。
+
+    SQLite 在任何模式下都只有一个写者。20 并发各自 commit 会让写锁排队，
+    且频繁 checkpoint 造成秒级尖刺（实测 persist P99 从 665 ms 恶化到 1927 ms）。
+    这里把短时间窗内到达的写入合并进一个事务，commit 次数降一到两个数量级。
+    """
+
+    def __init__(self, path):
+        self.path = str(path)
+        self.q = queue.Queue()
+        self._started = False
+        self._lock = threading.Lock()
+        self._db = None
+        self.max_batch = 128
+
+    def start(self):
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+            db = sqlite3.connect(self.path, check_same_thread=False)
+            db.row_factory = sqlite3.Row
+            for pragma in (
+                "PRAGMA foreign_keys=ON",
+                "PRAGMA busy_timeout=5000",
+                "PRAGMA journal_mode=WAL",
+                "PRAGMA synchronous=NORMAL",
+                "PRAGMA wal_autocheckpoint=4000",
+            ):
+                db.execute(pragma)
+            self._db = db
+            threading.Thread(target=self._loop, name="sqlite-writer", daemon=True).start()
+
+    def submit(self, fn):
+        future = Future()
+        self.q.put((fn, future))
+        return future
+
+    def _loop(self):
+        db = self._db
+        while True:
+            batch = [self.q.get()]
+            while len(batch) < self.max_batch:
+                try:
+                    batch.append(self.q.get_nowait())
+                except queue.Empty:
+                    break
+            try:
+                # 先全部写进同一个事务并 commit，再唤醒等待方：
+                # 否则请求方拿到 mid 返回给客户端时数据还没落盘，紧接着的
+                # 「会话是否存在」查询会查不到（单测 test_conversation_roundtrip 抓到过）。
+                pending = []
+                for fn, future in batch:
+                    try:
+                        pending.append((future, fn(db), None))
+                    except Exception as exc:  # noqa: BLE001
+                        pending.append((future, None, exc))
+                db.commit()
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    db.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+                for _, future in batch:
+                    if not future.done():
+                        future.set_exception(exc)
+                continue
+            for future, value, error in pending:
+                if error is not None:
+                    future.set_exception(error)
+                else:
+                    future.set_result(value)
+
+
+_WRITER = None
+_WRITER_LOCK = threading.Lock()
+
+
+def writer():
+    """按当前 DB 路径懒加载写线程。
+
+    不能把路径固化在模块级实例里：单测用 monkeypatch 换临时库，固化会导致
+    写入落到旧库、紧接着的会话查询 404。
+    """
+    global _WRITER
+    path = str(DB)
+    current = _WRITER
+    if current is not None and current.path == path:
+        return current
+    with _WRITER_LOCK:
+        if _WRITER is None or _WRITER.path != path:
+            fresh = _BatchWriter(path)
+            fresh.start()
+            _WRITER = fresh
+        return _WRITER
+
+
+def _insert(db, cid, question, response_json, new_conversation):
+    if new_conversation:
+        db.execute("INSERT INTO conversations(id,title) VALUES(?,?)", (cid, question[:32]))
+    cursor = db.execute(
+        "INSERT INTO messages(conversation_id,question,response) VALUES(?,?,?)",
+        (cid, question, response_json),
+    )
+    return cursor.lastrowid
+
+
+async def _persist(cid, question, response_json, new_conversation):
+    """写入走批量队列，事件循环只等一个 future。"""
+    future = writer().submit(lambda db: _insert(db, cid, question, response_json, new_conversation))
+    return await asyncio.wrap_future(future)
+
+
+def _conversation_exists(cid):
+    with connect() as db:
+        return db.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone() is not None
+
+
+_CLIENT = None
+_CLIENT_KEY = None
+
+
+def model_client(key):
+    """复用同一个 AsyncOpenAI：原版每请求新建，等于每请求一次 TLS 握手。"""
+    global _CLIENT, _CLIENT_KEY
+    if _CLIENT is None or _CLIENT_KEY != key:
+        _CLIENT = AsyncOpenAI(
+            api_key=key,
+            base_url=os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
+            timeout=45,
+            max_retries=0,
+        )
+        _CLIENT_KEY = key
+    return _CLIENT
 
 
 @asynccontextmanager
@@ -33,7 +195,18 @@ async def lifespan(app):
     app.state.passages = passages
     app.state.by_id = {p["id"]: p for p in passages}
     app.state.retriever = Retriever(passages)
+    app.state.reranker = None
+    try:
+        pool = int(os.getenv("RERANK_POOL", "0") or 0)
+    except ValueError:
+        pool = 0
+    if pool > 0 and Reranker is not None:
+        candidate = Reranker()
+        # 默认关闭：CPU 上重排 10 个候选约 430 ms，是检索本身的 30 倍。
+        # 用 RERANK_POOL=10 显式开启（见 docs/rerank实验_2026-12-09.md）。
+        app.state.reranker = candidate if candidate.ready() else None
     DB.parent.mkdir(parents=True, exist_ok=True)
+    writer()
     with connect() as db:
         db.executescript("""
         CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -43,6 +216,19 @@ async def lifespan(app):
 
 
 app = FastAPI(title="孔子问答 · 第一期", lifespan=lifespan)
+
+
+def retrieve(question):
+    """dense top-k，按 RERANK_POOL 决定是否再过一层 cross-encoder。"""
+    reranker = getattr(app.state, "reranker", None)
+    if reranker is None:
+        return app.state.retriever.search(question), 0.0
+    try:
+        pool = int(os.getenv("RERANK_POOL", "10"))
+    except ValueError:
+        pool = 10
+    candidates = app.state.retriever.search(question, limit=pool)
+    return reranker.rerank(question, candidates, top_k=5), reranker.last_ms
 
 
 class ChatRequest(BaseModel):
@@ -78,13 +264,13 @@ answer 使用纯文本，以空行分段；先回应弟子的困惑，按内容�
 证据不足、问题超范围或含无法证实的前提时，以角色口吻坦诚说明限制，如“此事现有文献未有确据，吾不可妄言”，并将 insufficient 设为 true，不因角色扮演补编事实。可以建议弟子补充背景，但不以反问代替说明资料不足。
 返回 JSON：answer（通俗中文，含必要解释，引用用 [文献ID] 标示），citation_ids（确实支持答案的文献ID数组），insufficient（布尔值）。
 引用ID只能选给出的资料ID，不能创造出处。证据不足时 citation_ids 可以为空。"""
-    async with AsyncOpenAI(api_key=key, base_url=os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com"), timeout=45, max_retries=0) as client:
-        result = await client.chat.completions.create(
-            model=os.getenv("DEEPSEEK_MODEL", "deepseek-flash"),
-            messages=[{"role": "system", "content": system}, {"role": "user", "content": json.dumps({"question": question, "evidence": passages}, ensure_ascii=False)}],
-            response_format={"type": "json_object"}, max_tokens=1800,
-            extra_body={"thinking": {"type": "disabled"}},
-        )
+    client = model_client(key)
+    result = await client.chat.completions.create(
+        model=os.getenv("DEEPSEEK_MODEL", "deepseek-flash"),
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": json.dumps({"question": question, "evidence": passages}, ensure_ascii=False)}],
+        response_format={"type": "json_object"}, max_tokens=1800,
+        extra_body={"thinking": {"type": "disabled"}},
+    )
     payload = Generated.model_validate_json(result.choices[0].message.content or "")
     usage = result.usage
     return payload, {"input_tokens": usage.prompt_tokens if usage else 0, "output_tokens": usage.completion_tokens if usage else 0, "model": result.model}
@@ -156,15 +342,17 @@ def conversation(conversation_id: str):
 async def chat(request: ChatRequest):
     start = time.perf_counter()
     if request.conversation_id:
-        with connect() as db:
-            if not db.execute("SELECT 1 FROM conversations WHERE id=?", (request.conversation_id,)).fetchone():
-                raise HTTPException(404, "会话不存在，请新建会话。")
+        if not await asyncio.to_thread(_conversation_exists, request.conversation_id):
+            raise HTTPException(404, "会话不存在，请新建会话。")
     if not os.getenv("DEEPSEEK_API_KEY", "").strip():
         raise HTTPException(503, "尚未配置模型密钥，请在后端 .env 中设置 DEEPSEEK_API_KEY。")
     try:
-        evidence = await asyncio.to_thread(app.state.retriever.search, request.question)
+        evidence, rerank_ms = await asyncio.to_thread(retrieve, request.question)
     except Exception:
         raise HTTPException(503, "检索不可用：请先运行 python -m backend.index 建立索引，并确认本地嵌入模型可加载。") from None
+    timings = {"retrieve_ms": round((time.perf_counter() - start) * 1000, 1)}
+    if rerank_ms:
+        timings["rerank_ms"] = round(rerank_ms, 1)
     try:
         generated, usage = await generate(request.question, evidence)
     except HTTPException:
@@ -178,6 +366,7 @@ async def chat(request: ChatRequest):
         raise HTTPException(503 if exc.status_code in messages else 502, messages.get(exc.status_code, "模型服务暂时不可用。")) from None
     except (ValidationError, ValueError, IndexError):
         raise HTTPException(502, "模型返回格式不正确，请重试。") from None
+    timings["generate_ms"] = round((time.perf_counter() - start) * 1000 - timings["retrieve_ms"], 1)
     allowed = {p["id"]: p for p in evidence}
     inline = re.findall(r"\[([^\[\]\n]+)\]", generated.answer)
     ids = list(dict.fromkeys(generated.citation_ids + inline))
@@ -189,13 +378,12 @@ async def chat(request: ChatRequest):
         status = "citation_warning"
         answer = "本次回答的引用未通过校验，暂不展示生成内容。请重试；下方可查看检索到的候选原文。"
         citations = []
-    response = {"answer": answer, "citations": citations, "candidates": evidence, "status": status, "strategy": "dense-v1", "usage": usage, "elapsed_ms": round((time.perf_counter() - start) * 1000)}
+    response = {"answer": answer, "citations": citations, "candidates": evidence, "status": status, "strategy": "dense-v1 · batch-encoder", "usage": usage, "elapsed_ms": round((time.perf_counter() - start) * 1000), "timing": timings}
     cid = request.conversation_id or uuid.uuid4().hex
-    with connect() as db:
-        if not request.conversation_id:
-            db.execute("INSERT INTO conversations(id,title) VALUES(?,?)", (cid, request.question[:32]))
-        cursor = db.execute("INSERT INTO messages(conversation_id,question,response) VALUES(?,?,?)", (cid, request.question, json.dumps(response, ensure_ascii=False)))
-        mid = cursor.lastrowid
+    persist_start = time.perf_counter()
+    mid = await _persist(cid, request.question, json.dumps(response, ensure_ascii=False), not request.conversation_id)
+    timings["persist_ms"] = round((time.perf_counter() - persist_start) * 1000, 1)
+    timings["total_ms"] = round((time.perf_counter() - start) * 1000, 1)
     return {"id": mid, "conversation_id": cid, "question": request.question, **response}
 
 
