@@ -1,0 +1,23 @@
+# Normalize line endings: store LF in the repo, check out per platform.
+# Without this, a Windows working copy reports every file as modified.
+* text=auto
+
+# Binary assets: never apply eol conversion or text diff
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.pdf binary
+*.db binary
+*.sqlite binary
+*.npz binary
+*.npy binary
+*.safetensors binary
+*.onnx binary
+*.bin binary

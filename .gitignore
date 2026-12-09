@@ -12,3 +12,9 @@ data/models/
 .env.*
 !.env.example
 .impeccable/hook.cache.json
+
+# Local tool state — not part of the app
+# (.agents/, .codex/, .impeccable/, outputs/ are already tracked upstream — do NOT ignore them)
+.sync-kongzi-2/
+frontend/.npm-cache/
+
