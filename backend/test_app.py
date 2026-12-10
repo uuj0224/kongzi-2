@@ -167,3 +167,54 @@ def test_real_sdk_request_contract_without_network(client, monkeypatch):
     assert result.citation_ids == [passage["id"]]
     assert usage["input_tokens"] == 20
     assert usage["model"] == "test-fixed-model"
+
+
+def test_comic_requires_configured_service_and_exact_source(client, monkeypatch):
+    monkeypatch.delenv("COMIC_IMAGE_API_KEY", raising=False)
+    selection = {"passage_id": "ly-01-001", "quote": "学而时习之"}
+    assert client.get("/api/health").json()["comic_image_configured"] is False
+    assert client.post("/api/comics", json=selection).status_code == 503
+    for quote in ("", "  ", "甲" * 241, "学而不思则罔"):
+        assert client.post("/api/comics", json=dict(selection, quote=quote)).status_code == 422
+    assert client.post("/api/comics", json=dict(selection, passage_id="missing")).status_code == 404
+
+
+def test_comic_sends_source_and_returns_temporary_image(client, monkeypatch):
+    import httpx
+
+    monkeypatch.setenv("COMIC_IMAGE_API_KEY", "test-image-placeholder")
+    monkeypatch.setenv("COMIC_IMAGE_BASE_URL", "https://image.example.invalid/v1")
+    monkeypatch.setenv("COMIC_IMAGE_MODEL", "gpt-image-1")
+    monkeypatch.setenv("COMIC_IMAGE_SIZE", "1536x1024")
+    encoded = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jA7sAAAAASUVORK5CYII="
+
+    def handler(request):
+        assert request.url == "https://image.example.invalid/v1/images/generations"
+        assert request.headers["Authorization"] == "Bearer test-image-placeholder"
+        payload = json.loads(request.content)
+        assert "response_format" not in payload
+        assert payload["model"] == "gpt-image-1"
+        assert payload["size"] == "1536x1024"
+        assert "《论语》" in payload["prompt"] and "学而时习之" in payload["prompt"]
+        assert "严格依据下方原文的事件、人物关系、地点和动作" in payload["prompt"]
+        assert "必须先理解这段原文的上下文" in payload["prompt"]
+        assert "不能新增历史人物、对白、事件或现代物件" in payload["prompt"]
+        return httpx.Response(200, json={"data": [{"b64_json": encoded}]})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(**kw, transport=httpx.MockTransport(handler)))
+    assert client.get("/api/health").json()["comic_image_configured"] is True
+    result = client.post("/api/comics", json={"passage_id": " ly-01-001 ", "quote": " 学而时习之 "})
+    assert result.status_code == 200
+    assert result.headers["cache-control"] == "no-store"
+    assert result.json() == {"image": "data:image/png;base64," + encoded}
+    assert client.get("/api/conversations").json() == []
+
+
+def test_comic_rejects_malformed_provider_data():
+    from fastapi import HTTPException
+
+    for payload in ({"data": []}, {"data": [{"b64_json": "bad data"}]}, {"data": [{"b64_json": "dGV4dA=="}]}):
+        with pytest.raises(HTTPException) as exc:
+            main.comics.image_data_uri(payload)
+        assert exc.value.status_code == 502

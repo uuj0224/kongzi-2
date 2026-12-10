@@ -1,12 +1,18 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import QuestionComposer from './QuestionComposer.vue'
 
+const ComicStudio = defineAsyncComponent(() => import('./ComicStudio.vue'))
+type View = 'chat' | 'comics' | 'library'
+function routeFromHash(): View {
+  const hash = window.location.hash.slice(1)
+  return hash === 'comics' || hash === 'library' ? hash : 'chat'
+}
 type Passage = { id: string; book: string; chapter: string; section: number; text: string; note?: string; source_url: string; kind: string }
 type Message = { id: number; question: string; answer: string; citations: Passage[]; candidates: Passage[]; elapsed_ms: number; status: string }
 type Book = { name: string; kind: string; count: number; chapters: string[] }
-const view = ref('chat'), busy = ref(false), error = ref(''), notice = ref('')
+const view = ref<View>(routeFromHash()), busy = ref(false), error = ref(''), notice = ref('')
 const cid = ref<string>(), messages = ref<Message[]>([]), pendingQuestion = ref('')
 const drafts = ref<Record<string, string>>({})
 const question = computed({
@@ -18,13 +24,14 @@ const histories = ref<History[]>([]), historyQuery = ref(''), books = ref<Book[]
 const historyRefreshing = ref(false), historyError = ref('')
 const activeBook = ref('论语'), chapter = ref(''), query = ref(''), page = ref(1), total = ref(0)
 const passages = ref<Passage[]>([]), selected = ref<Passage>()
-const status = ref({ model_configured: false, index_ready: false, passages: 0 })
-const ready = ref(false), initialBusy = ref(true), historyBusy = ref(false), browseBusy = ref(false)
+const comicPassage = ref<Passage>()
+const status = ref({ comic_image_configured: false })
+const initialBusy = ref(true), historyBusy = ref(false), browseBusy = ref(false)
 const turns = ref<HTMLElement>(), copiedId = ref<number>(), copyingId = ref<number>()
 const historyOpen = ref(false)
 const pageSize = 10
 const chapterQuery = ref(''), expandedNotes = ref(false)
-const sourceBusy = ref(false), sourceError = ref('')
+const sourceId = ref<string>(), sourceBusy = ref(false), sourceError = ref('')
 let chatController: AbortController | undefined
 const isLanding = computed(() => view.value === 'chat' && !messages.value.length && !busy.value && !historyBusy.value)
 function prepareQuestion(text: string) {
@@ -32,15 +39,23 @@ function prepareQuestion(text: string) {
   const draft = question.value.trim()
   const prepared = draft && draft !== text ? draft + '\n\n' + text : text
   if (prepared.length > 1200) { error.value = '当前草稿较长，无法再加入这段内容。请先发送或缩短草稿，已有文字已保留。'; return }
-  question.value = prepared; error.value = ''; notice.value = '问题已准备好，可以补充或修改后再发送。'; view.value = 'chat'
+  question.value = prepared; error.value = ''; notice.value = ''; view.value = 'chat'
   nextTick(() => document.getElementById('question')?.focus())
 }
 function preparePassage(p: Passage) {
   prepareQuestion('请解释《' + p.book + '》' + p.chapter + '中的这段话：' + p.text.slice(0, 850))
 }
+function openComic(p?: Passage) {
+  comicPassage.value = p
+  navigate('comics')
+}
 let browseVersion = 0
 let copyVersion = 0
-const examples = ['夫子，弟子读书常感迷茫，该如何结合学习与思考？', '夫子，弟子与朋友意见不合，该如何相处？', '夫子，如何理解“己所不欲，勿施于人”？', '夫子，弟子想请教《礼记》中教学相长的道理。']
+const examples = [
+  { label: '读书总记不住', question: '夫子，弟子读书时常常记不牢，该怎样学习？' },
+  { label: '与朋友意见不合', question: '夫子，弟子与朋友意见不合，又怕伤了和气，该如何相处？' },
+  { label: '犯错后难以释怀', question: '夫子，弟子因一时冲动说错了话，一直耿耿于怀，该怎么办？' },
+]
 const chapters = computed(() => books.value.find(b => b.name === activeBook.value)?.chapters || [])
 const filteredChapters = computed(() => chapters.value.filter(c => c.includes(chapterQuery.value.trim())))
 const filteredHistories = computed(() => histories.value.filter(h => [h.full_title || h.title, h.preview].join(' ').includes(historyQuery.value.trim())))
@@ -51,7 +66,6 @@ function historyDate(value: string) {
   const date = new Date(value.includes('T') ? value : value.replace(' ', 'T') + 'Z')
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN', { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 }
-const connected = computed(() => ready.value && status.value.model_configured && status.value.index_ready)
 
 async function api(path: string, init?: RequestInit) {
   let response: Response
@@ -60,7 +74,12 @@ async function api(path: string, init?: RequestInit) {
   let data
   try { data = await response.json() }
   catch (e) { if (e instanceof DOMException && e.name === 'AbortError') throw e; throw new Error('服务暂时无法响应。请稍后重试。') }
-  if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '输入内容不符合要求，请检查后重试。')
+  if (!response.ok) {
+    if (path === '/chat' && response.status === 503 && /密钥|检索不可用/.test(String(data.detail))) {
+      throw new Error('夫子暂时无法应答，你的问题已保留。此时仍可阅读典籍和名句漫画。')
+    }
+    throw new Error(typeof data.detail === 'string' ? data.detail : '输入内容不符合要求，请检查后重试。')
+  }
   return data
 }
 async function refreshHistory() { histories.value = await api('/conversations') }
@@ -113,7 +132,15 @@ async function browse(reset = false) {
   } catch (e) { if (version === browseVersion) report(e) }
   finally { if (version === browseVersion) browseBusy.value = false }
 }
-async function showLibrary() { error.value = ''; view.value = 'library'; await browse() }
+function followHash() { view.value = routeFromHash() }
+function navigate(target: View) {
+  if (view.value !== target) { error.value = ''; view.value = target }
+}
+watch(view, (next) => {
+  if (routeFromHash() !== next) window.location.hash = next
+  if (next === 'library') void browse()
+  window.scrollTo(0, 0)
+})
 async function changePage(next: number) {
   if (browseBusy.value || next < 1 || next > pageCount.value) return
   page.value = next; await browse(); await nextTick()
@@ -125,13 +152,15 @@ async function openHistory() {
   catch { historyError.value = '暂时无法更新问学记录，请重试。' }
   finally { historyRefreshing.value = false }
 }
-async function showSource(p: Passage) {
-  selected.value = p; sourceBusy.value = true; sourceError.value = ''
+async function showSource(p: Passage | string) {
+  const id = typeof p === 'string' ? p : p.id
+  selected.value = typeof p === 'string' ? undefined : p
+  sourceId.value = id; sourceBusy.value = true; sourceError.value = ''
   try {
-    const data = await api('/passages/' + encodeURIComponent(p.id))
-    if (selected.value?.id === p.id) selected.value = data
-  } catch { if (selected.value?.id === p.id) sourceError.value = '暂时无法核对最新出处。下方保留已有原文，请重试。' }
-  finally { if (selected.value?.id === p.id) sourceBusy.value = false }
+    const data = await api('/passages/' + encodeURIComponent(id))
+    if (sourceId.value === id) selected.value = data
+  } catch { if (sourceId.value === id) sourceError.value = '暂时无法核对出处，请重试。' }
+  finally { if (sourceId.value === id) sourceBusy.value = false }
 }
 function answerBlocks(answer: string) {
   return answer.replace(/\r\n?/g, '\n')
@@ -155,50 +184,57 @@ async function copyAnswer(m: Message) {
   finally { copyingId.value = undefined }
 }
 onMounted(async () => {
+  window.addEventListener('hashchange', followHash)
+  if (view.value === 'library') void browse()
   try {
     const [health, catalog] = await Promise.all([api('/health'), api('/catalog')])
-    status.value = health; books.value = catalog; await refreshHistory(); ready.value = true
+    status.value = health; books.value = catalog; await refreshHistory()
   } catch (e) { report(e) }
   finally { initialBusy.value = false }
 })
+onUnmounted(() => window.removeEventListener('hashchange', followHash))
 </script>
 
 <template>
   <div class="app-shell">
     <header class="site-header">
-      <a class="brand" href="#" @click.prevent="newChat"><span class="seal">孔</span><span>孔子问答<small>与经典对话</small></span></a>
-      <nav aria-label="主导航"><button :class="{active: view === 'chat'}" :aria-current="view === 'chat' ? 'page' : undefined" @click="view = 'chat'">问答书房</button><button :class="{active: view === 'library'}" :aria-current="view === 'library' ? 'page' : undefined" @click="showLibrary">典籍文库</button></nav>
-      <div class="header-actions"><span class="connection" :class="{online: connected}" role="status" aria-live="polite"><i></i>{{ initialBusy ? '正在连接' : connected ? '知识库已就绪' : '服务待就绪' }}</span><button class="history-trigger" @click="openHistory"><Icon name="clock" :size="17" />问学记录<span>{{ histories.length }}</span></button><button v-if="!isLanding" class="new-chat" :disabled="busy || historyBusy" @click="newChat"><Icon name="plus" :size="16" />新建问学</button></div>
+      <a class="brand" href="#chat" @click.prevent="navigate('chat')"><span class="seal">孔</span><span>孔子问答</span></a>
+      <nav aria-label="主导航">
+        <button :class="{active: view === 'chat'}" :aria-current="view === 'chat' ? 'page' : undefined" @click="navigate('chat')">与夫子对话</button>
+        <button :class="{active: view === 'comics'}" :aria-current="view === 'comics' ? 'page' : undefined" @click="openComic()">名句漫画</button>
+        <button :class="{active: view === 'library'}" :aria-current="view === 'library' ? 'page' : undefined" @click="navigate('library')">典籍文库</button>
+      </nav>
+      <div class="header-actions"><button class="history-trigger" @click="openHistory"><Icon name="clock" :size="16" />问学记录</button><button v-if="view === 'chat' && !isLanding" class="new-chat" :disabled="busy || historyBusy" @click="newChat"><Icon name="plus" :size="16" />新建问学</button></div>
     </header>
     <main>
-      <div v-if="ready && (!status.model_configured || !status.index_ready)" class="notice setup" role="status">服务尚未就绪，请检查后端配置。典籍文库可直接阅读。</div>
-      <section v-if="isLanding" class="landing" aria-label="问答书房首页">
+      <section v-if="isLanding" class="landing" aria-label="与夫子对话">
         <div class="exhibition-hero">
-          <img class="hero-art" src="/images/confucius-study.webp" width="1920" height="960" alt="孔子在书院展读竹简，远山与庭院相映的 AI 水墨设色画卷" fetchpriority="high">
-          <div class="hero-copy"><h1>有所问，<br><span>亦有所得。</span></h1><p class="intro">以孔子弟子的身份，向先贤询问生活中的困惑</p>
-<QuestionComposer v-model="question" :busy="busy" :locked="historyBusy" :error="error" :notice="notice" @stop="stopWaiting" @clear-error="error = ''" @submit="send()" />
+          <img class="hero-art" src="/images/confucius-study.webp" width="1920" height="960" alt="水墨书院里，夫子在案前展读竹简" fetchpriority="high">
+          <div class="hero-copy"><h1>今日，<br>有何<span>所惑？</span></h1><p class="intro">以孔子弟子的身份，向先贤询问生活中的困惑</p>
+            <QuestionComposer v-model="question" :busy="busy" :locked="historyBusy" :error="error" :notice="notice" @stop="stopWaiting" @clear-error="error = ''" @submit="send()" />
+            <div class="suggestions" role="group" aria-label="选一个话题"><button v-for="q in examples" :key="q.label" @click="prepareQuestion(q.question)">{{ q.label }}</button></div>
           </div>
         </div>
-        <div class="art-caption"><span>孔子读书图 · AI 艺术创作</span><span>以文会友，以问求知。</span></div>
-        <section class="discovery"><div class="discovery-heading"><h2>从一个问题，走近孔子。</h2><p>学习、交友、修身，与千年前的思想相遇。</p></div><div class="suggestions"><button v-for="q in examples" :key="q" @click="prepareQuestion(q)"><span>{{ q }}</span><Icon name="arrow" :size="18" /></button></div></section>
-        <div class="collection-link"><p><span>典籍为据</span>《论语》<b>·</b>《史记》<b>·</b>《礼记》</p><button class="text-button" @click="showLibrary">展卷阅读<Icon name="arrow" :size="17" /></button></div>
+        <div class="art-caption"><span>孔子读书图</span><span>AI 角色演绎与绘景</span></div>
       </section>
-      <section v-else-if="view === 'chat'" class="chat-page has-messages"><div class="conversation-title"><span>问答书房</span><span>以弟子之礼问学 · 孔子 AI 模拟</span></div>
+      <section v-else-if="view === 'chat'" class="chat-page has-messages"><div class="conversation-title"><h1>与夫子对话</h1><span>AI 角色演绎</span></div>
         <div v-if="historyBusy" class="answer-skeleton" role="status" aria-label="正在读取会话"><span></span><span></span><span></span></div>
         <div v-else-if="messages.length || busy" class="thread" aria-live="polite">
           <article v-for="m in messages" :key="m.id" class="turn">
-            <div class="question"><span class="question-mark">问</span><h2>{{ m.question }}</h2></div>
-            <div class="answer-label"><span class="scholar-avatar" aria-hidden="true"><img src="/images/confucius-portrait.webp" width="640" height="800" alt=""></span><span class="guide-identity">夫子答疑<small>孔子口吻 · AI 模拟</small></span><span class="answer-state" :class="{ warning: m.status !== 'ok' }">{{ m.status === 'insufficient' ? '资料不足' : m.status === 'citation_warning' ? '引用待核验' : '依据文献整理' }}</span></div>
+            <div class="question"><span class="question-mark">弟子</span><h2>{{ m.question }}</h2></div>
+            <div class="answer-label"><span class="scholar-avatar" aria-hidden="true"><img src="/images/confucius-portrait.webp" width="640" height="800" alt=""></span><span class="guide-identity">夫子</span><span v-if="m.status !== 'ok'" class="answer-state warning">{{ m.status === 'insufficient' ? '文献所载有限' : '引用待核验' }}</span></div>
             <div class="answer"><section v-for="(block, b) in answerBlocks(m.answer)" :key="b" class="answer-section"><h3 v-if="block.title">{{ block.title }}</h3><p v-if="block.text"><template v-for="(part, i) in answerParts(block.text, m)" :key="i"><button v-if="part.citation" class="inline-citation" :aria-label="'查看引用 ' + (m.citations.findIndex(p => p.id === part.citation?.id) + 1) + '：《' + part.citation.book + '》' + part.citation.chapter + '第' + part.citation.section + '段原文'" :title="'查看《' + part.citation.book + '》' + part.citation.chapter + '原文'" @click="showSource(part.citation)">{{ m.citations.findIndex(p => p.id === part.citation?.id) + 1 }}</button><template v-else>{{ part.text }}</template></template></p></section></div>
-            <div v-if="m.citations.length" class="citations"><p class="source-heading"><Icon name="book" :size="16" />本次回答引用<span>{{ m.citations.length }} 条原文</span></p><button v-for="p in m.citations" :key="p.id" @click="showSource(p)"><span class="citation-title">{{ p.book }} · {{ p.chapter }} {{ p.section }}<small>{{ p.text.slice(0, 65) }}{{ p.text.length > 65 ? '…' : '' }}</small></span><span class="citation-kind">{{ p.kind }}<Icon name="external" :size="14" /></span></button></div>
-            <details v-if="m.candidates?.length" class="candidates"><summary>查看检索候选原文<span>候选不代表已支持答案</span></summary><button v-for="p in m.candidates" :key="p.id" class="candidate" @click="showSource(p)"><span>{{ p.book }} · {{ p.chapter }} {{ p.section }}</span>{{ p.text.slice(0, 65) }}…</button></details>
-            <div class="answer-tools"><span><Icon name="clock" :size="14" />{{ (m.elapsed_ms / 1000).toFixed(1) }} 秒</span><button class="text-button" :disabled="copyingId === m.id" @click="copyAnswer(m)"><Icon :name="copiedId === m.id ? 'check' : 'copy'" :size="15" /><span aria-live="polite">{{ copiedId === m.id ? '已复制' : '复制回答' }}</span></button></div>
+            <details v-if="m.citations.length" class="citations"><summary>所引原文 · {{ m.citations.length }} 则</summary><div v-for="p in m.citations" :key="p.id" class="citation-row"><button class="citation-source" @click="showSource(p)"><span class="citation-title">{{ p.book }} · {{ p.chapter }} {{ p.section }}<small>{{ p.text.slice(0, 65) }}{{ p.text.length > 65 ? '…' : '' }}</small></span><Icon name="chevron" :size="14" /></button><button class="text-button citation-comic" @click="openComic(p)">生成漫画<Icon name="arrow" :size="14" /></button></div></details>
+            <details v-if="m.status !== 'ok' && m.candidates?.length" class="candidates"><summary>延伸阅读</summary><button v-for="p in m.candidates" :key="p.id" class="candidate" @click="showSource(p)"><span>{{ p.book }} · {{ p.chapter }} {{ p.section }}</span>{{ p.text.slice(0, 65) }}…</button></details>
+            <div class="answer-tools"><button class="text-button" :disabled="copyingId === m.id" @click="copyAnswer(m)"><Icon :name="copiedId === m.id ? 'check' : 'copy'" :size="15" /><span aria-live="polite">{{ copiedId === m.id ? '已复制' : '复制回答' }}</span></button></div>
           </article>
-          <div v-if="busy" class="pending-turn"><div class="question"><span class="question-mark">问</span><h2>{{ pendingQuestion }}</h2></div><div class="thinking" role="status"><span class="thinking-dot"></span>正在查阅典籍、整理回答，请稍候…</div><div class="answer-skeleton" aria-hidden="true"><span></span><span></span><span></span></div></div>
+          <div v-if="busy" class="pending-turn"><div class="question"><span class="question-mark">弟子</span><h2>{{ pendingQuestion }}</h2></div><div class="thinking" role="status"><span class="thinking-dot"></span>夫子沉吟片刻…</div></div>
           <div ref="turns"></div>
         </div>
-<QuestionComposer v-model="question" :busy="busy" :locked="historyBusy" :error="error" :notice="notice" @stop="stopWaiting" @clear-error="error = ''" @submit="send()" />
+        <QuestionComposer v-model="question" :busy="busy" :locked="historyBusy" :error="error" :notice="notice" @stop="stopWaiting" @clear-error="error = ''" @submit="send()" />
       </section>
+      <div v-if="view === 'comics' && error" class="notice error" role="alert"><span>{{ error }}</span><button @click="error = ''" aria-label="关闭错误提示"><Icon name="close" /></button></div>
+      <KeepAlive><ComicStudio v-if="view === 'comics'" :passage="comicPassage" :ai-available="status.comic_image_configured" :ask-disabled="busy || historyBusy" @ask="prepareQuestion" @source="showSource" /></KeepAlive>
       <section v-if="view === 'library'" class="library">
         <div v-if="error" class="notice error" role="alert"><span>{{ error }}</span><button @click="error = ''" aria-label="关闭错误提示"><Icon name="close" /></button></div>
         <div class="library-heading"><div><h1>展卷，有所见。</h1><p>保留文献出处，在不同记述之间认识孔子。</p></div><span class="library-summary">{{ books.length }} 部典籍<span>原典 · 史传 · 后世记述</span></span></div>
@@ -209,13 +245,12 @@ onMounted(async () => {
         <div class="reader-toolbar"><span>第 {{ resultRange }} 段 · 第 {{ page }} / {{ pageCount }} 页</span><label class="note-toggle"><input v-model="expandedNotes" type="checkbox">展开全部释义</label><div class="page-actions"><el-button :disabled="page <= 1 || browseBusy" aria-label="上一页原文" @click="changePage(page - 1)">上一页</el-button><el-button :disabled="page >= pageCount || browseBusy" aria-label="下一页原文" @click="changePage(page + 1)">下一页</el-button></div></div>
         <div class="passage-list" :aria-busy="browseBusy">
           <template v-if="browseBusy"><div v-for="i in 3" :key="i" class="answer-skeleton" aria-hidden="true"><span></span><span></span><span></span></div></template>
-          <template v-else><article v-for="p in passages" :key="p.id"><div class="passage-meta"><span>{{ p.chapter }} · {{ p.section }}</span><button class="text-button" @click="showSource(p)">查看出处<Icon name="external" :size="14" /></button></div><p class="original">{{ p.text }}</p><details v-if="p.note" :key="p.id + String(expandedNotes)" class="note passage-note" :open="expandedNotes"><summary>项目整理释义<span>非权威译注</span></summary><p>{{ p.note }}</p></details><button class="ask-passage text-button" @click="preparePassage(p)" :disabled="busy || historyBusy">用这段原文提问<Icon name="arrow" :size="16" /></button></article><div v-if="!passages.length" class="empty-results"><Icon name="search" :size="28" /><h2>没有找到相关原文</h2><p>试试更短的词语，或清除篇章和搜索条件后重新查找。</p><el-button @click="query = ''; chapter = ''; browse(true)">清除筛选</el-button></div></template>
+          <template v-else><article v-for="p in passages" :key="p.id"><div class="passage-meta"><span>{{ p.chapter }} · {{ p.section }}</span><button class="text-button" @click="showSource(p)">查看出处<Icon name="external" :size="14" /></button></div><p class="original">{{ p.text }}</p><details v-if="p.note" :key="p.id + String(expandedNotes)" class="note passage-note" :open="expandedNotes"><summary>项目整理释义<span>非权威译注</span></summary><p>{{ p.note }}</p></details><div class="passage-actions"><button class="ask-passage text-button" @click="preparePassage(p)" :disabled="busy || historyBusy">用这段原文提问<Icon name="arrow" :size="16" /></button><button class="ask-passage text-button" @click="openComic(p)">生成这段漫画<Icon name="arrow" :size="16" /></button></div></article><div v-if="!passages.length" class="empty-results"><Icon name="search" :size="28" /><h2>没有找到相关原文</h2><p>试试更短的词语，或清除篇章和搜索条件后重新查找。</p><el-button @click="query = ''; chapter = ''; browse(true)">清除筛选</el-button></div></template>
         </div>
         <div class="pagination"><el-button :disabled="page <= 1 || browseBusy" @click="changePage(page - 1)">上一页</el-button><span>第 {{ page }} / {{ pageCount }} 页</span><el-button :disabled="page >= pageCount || browseBusy" @click="changePage(page + 1)">下一页</el-button></div>
         </div></div>
       </section>
 
-      <footer class="footer"><span>孔子问答</span><span>读经典，也读生活。</span><span>{{ status.passages }} 段文献 · 原文可追溯</span></footer>
     </main>
     <el-drawer v-model="historyOpen" title="问学记录" size="360px">
       <p class="drawer-intro">重读已有问答。每次提问独立回答，追问时请写明背景。</p>
@@ -226,8 +261,8 @@ onMounted(async () => {
         <button v-for="h in filteredHistories" :key="h.id" :class="{chosen: cid === h.id}" :aria-current="cid === h.id ? 'true' : undefined" :title="h.full_title || h.title" :disabled="busy || historyBusy" @click="openChat(h.id)"><span class="history-entry"><strong>{{ h.full_title || h.title }}</strong><small>{{ historyDate(h.updated_at) }} · {{ h.message_count }} 次问答</small><span v-if="h.preview" class="history-preview">{{ h.preview }}</span></span><Icon name="chevron" :size="15" /></button>
       </div>
     </el-drawer>
-    <el-dialog :model-value="!!selected" title="原文与出处" width="680px" @close="selected = undefined"><template v-if="selected">
-      <p v-if="sourceBusy" role="status" class="source-loading">正在核对出处…</p><div v-if="sourceError" class="notice error" role="alert"><span>{{ sourceError }}</span><button class="text-button" @click="showSource(selected)">重试</button></div>
+    <el-dialog :model-value="!!sourceId" title="原文与出处" width="min(680px, 94vw)" @close="sourceId = undefined; selected = undefined">
+      <p v-if="sourceBusy" role="status" class="source-loading">正在核对出处…</p><div v-if="sourceError" class="notice error" role="alert"><span>{{ sourceError }}</span><button class="text-button" @click="sourceId && showSource(selected ?? sourceId)">重试</button></div><template v-if="selected">
       <div class="source-meta"><span>{{ selected.kind }}</span><span>{{ selected.id }}</span></div><h2>{{ selected.book }} · {{ selected.chapter }} {{ selected.section }}</h2><p class="original source-original">{{ selected.text }}</p><div v-if="selected.note" class="note"><b>项目整理释义 · 非权威译注</b><p>{{ selected.note }}</p></div><p class="source-disclaimer">章句编号依当前资料底本；长篇按项目分段编号。史传和后世记述不直接等同于孔子原话。</p><a class="source-link" :href="selected.source_url" target="_blank" rel="noopener noreferrer">查看原始资料<Icon name="external" :size="15" /></a><p class="source-version">资料保存于 GitHub 固定版本，便于核对出处。</p>
     </template></el-dialog>
   </div>

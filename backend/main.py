@@ -16,6 +16,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
 from openai import AsyncOpenAI, APIConnectionError, APIStatusError, APITimeoutError
 from pydantic import BaseModel, Field, ValidationError, field_validator
+from . import comics
 from .retrieval import ROOT, Retriever, normalize
 
 try:
@@ -194,6 +195,7 @@ async def lifespan(app):
     passages = json.loads((ROOT / "data/passages.json").read_text())
     app.state.passages = passages
     app.state.by_id = {p["id"]: p for p in passages}
+    app.state.comic_slots = asyncio.BoundedSemaphore(2)
     app.state.retriever = Retriever(passages)
     app.state.reranker = None
     try:
@@ -216,6 +218,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title="孔子问答 · 第一期", lifespan=lifespan)
+app.include_router(comics.router)
 
 
 def retrieve(question):
@@ -278,7 +281,11 @@ answer 使用纯文本，以空行分段；先回应弟子的困惑，按内容�
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "phase": 1, "model_configured": bool(os.getenv("DEEPSEEK_API_KEY", "").strip()), "index_ready": app.state.retriever.path.exists(), "passages": len(app.state.passages)}
+    return {
+        "status": "ok", "phase": 1, "model_configured": bool(os.getenv("DEEPSEEK_API_KEY", "").strip()),
+        "comic_image_configured": bool(comics.image_key()), "index_ready": app.state.retriever.path.exists(),
+        "passages": len(app.state.passages),
+    }
 
 
 @app.get("/api/catalog")

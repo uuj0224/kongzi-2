@@ -45,8 +45,8 @@ async def main():
 
         await page.route('**/api/chat', chat)
         await page.goto('http://127.0.0.1:8000')
-        await page.locator('.connection.online').wait_for()
-        assert await page.locator('.connection').get_attribute('role') == 'status'
+        await page.locator('#question').wait_for()
+        assert await page.locator('nav [aria-current="page"]').inner_text() == '与夫子对话'
         for width, height in [(1100, 800), (1280, 900), (1440, 1000), (1920, 1080)]:
             await page.set_viewport_size({'width': width, 'height': height})
             assert await page.evaluate('document.documentElement.scrollWidth <= innerWidth'), width
@@ -97,6 +97,7 @@ async def main():
 
         await page.route('**/api/passages/' + passage['id'], source_failure)
         # Use the known citation passage, independent of the fixture answer's formatting.
+        await page.locator('.citations summary').first.click()
         await page.locator('.citations > button').first.click()
         await page.get_by_role('dialog').get_by_role('alert').wait_for()
         assert await page.locator('.source-original').inner_text() == passage['text']
@@ -146,7 +147,7 @@ async def main():
         await page.locator('.passage-list article').first.wait_for()
         await page.get_by_role('button', name='用这段原文提问').first.click()
         await page.get_by_role('alert').wait_for()
-        await page.get_by_role('button', name='问答书房', exact=True).click()
+        await page.get_by_role('button', name='与夫子对话', exact=True).click()
         assert await page.locator('#question').input_value() == '长' * 1199
         assert not errors, errors
         (OUT / 'refinement-checks.json').write_text(json.dumps({

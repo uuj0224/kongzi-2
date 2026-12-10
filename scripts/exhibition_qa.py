@@ -4,10 +4,10 @@ from playwright.async_api import async_playwright
 ROOT=Path(__file__).resolve().parents[1]; OUT=ROOT/'artifacts';OUT.mkdir(exist_ok=True)
 async def main():
  async with async_playwright() as pw:
-  browser=await pw.chromium.launch(executable_path='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless=True)
+  browser=await pw.chromium.launch(channel='chrome',headless=True)
   context=await browser.new_context(viewport={'width':1440,'height':1000},reduced_motion='reduce',permissions=['clipboard-read','clipboard-write'])
   page=await context.new_page();errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
-  await page.goto('http://127.0.0.1:8000');await page.locator('.connection.online').wait_for();await page.locator('.hero-art').evaluate('(i)=>i.decode()');await page.evaluate('document.fonts.ready')
+  await page.goto('http://127.0.0.1:8000');await page.locator('#question').wait_for();await page.locator('.hero-art').evaluate('(i)=>i.decode()');await page.evaluate('document.fonts.ready')
   await page.screenshot(path=str(OUT/'exhibition-home.png'),full_page=True,animations='disabled')
   for w,h in [(1100,800),(1280,900),(1440,1000),(1920,1080)]:
    await page.set_viewport_size({'width':w,'height':h});assert await page.evaluate('document.documentElement.scrollWidth<=innerWidth'),w
