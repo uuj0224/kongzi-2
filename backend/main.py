@@ -2,6 +2,7 @@ import asyncio
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
 import json
+import math
 import os
 import queue
 import re
@@ -53,6 +54,14 @@ def connect():
     return db
 
 
+class _WriteQueueUnavailable(RuntimeError):
+    pass
+
+
+class _WriteQueueTimeout(TimeoutError):
+    pass
+
+
 class _BatchWriter:
     """单写线程 + 批量事务。
 
@@ -61,71 +70,134 @@ class _BatchWriter:
     这里把短时间窗内到达的写入合并进一个事务，commit 次数降一到两个数量级。
     """
 
-    def __init__(self, path):
+    def __init__(self, path, *, capacity=None, queue_timeout=None):
         self.path = str(path)
+        self.capacity = int(os.getenv("WRITE_QUEUE_CAPACITY", "256")) if capacity is None else capacity
+        self.queue_timeout = float(os.getenv("WRITE_QUEUE_TIMEOUT", "5")) if queue_timeout is None else queue_timeout
+        if not isinstance(self.capacity, int) or self.capacity <= 0:
+            raise ValueError("WRITE_QUEUE_CAPACITY 必须为正整数")
+        if not math.isfinite(self.queue_timeout) or self.queue_timeout <= 0:
+            raise ValueError("WRITE_QUEUE_TIMEOUT 必须为有限正数，单位为秒")
+        # 容量包含批次中尚未完成的任务，关闭信号可独立入队。
+        self._slots = threading.BoundedSemaphore(self.capacity)
         self.q = queue.Queue()
         self._started = False
+        self._closed = False
         self._lock = threading.Lock()
         self._db = None
+        self._thread = None
         self.max_batch = 128
 
     def start(self):
         with self._lock:
+            if self._closed:
+                raise RuntimeError("写入队列已关闭")
             if self._started:
                 return
-            self._started = True
             db = sqlite3.connect(self.path, check_same_thread=False)
-            db.row_factory = sqlite3.Row
-            for pragma in (
-                "PRAGMA foreign_keys=ON",
-                "PRAGMA busy_timeout=5000",
-                "PRAGMA journal_mode=WAL",
-                "PRAGMA synchronous=NORMAL",
-                "PRAGMA wal_autocheckpoint=4000",
-            ):
-                db.execute(pragma)
-            self._db = db
-            threading.Thread(target=self._loop, name="sqlite-writer", daemon=True).start()
+            try:
+                db.row_factory = sqlite3.Row
+                for pragma in (
+                    "PRAGMA foreign_keys=ON",
+                    "PRAGMA busy_timeout=5000",
+                    "PRAGMA journal_mode=WAL",
+                    "PRAGMA synchronous=NORMAL",
+                    "PRAGMA wal_autocheckpoint=4000",
+                ):
+                    db.execute(pragma)
+                self._db = db
+                self._thread = threading.Thread(target=self._loop, name="sqlite-writer", daemon=True)
+                self._thread.start()
+            except Exception:
+                db.close()
+                raise
+            self._started = True
 
     def submit(self, fn):
         future = Future()
-        self.q.put((fn, future))
+        with self._lock:
+            if self._closed or not self._started:
+                raise _WriteQueueUnavailable("保存服务暂时不可用，请稍后重试。")
+            if not self._slots.acquire(blocking=False):
+                raise _WriteQueueUnavailable("保存队列已满，请稍后重试。")
+            deadline = time.monotonic() + self.queue_timeout
+            self.q.put((fn, future, deadline))
         return future
 
+    def close(self):
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self.q.put(None)
+            thread = self._thread
+        if thread is not None:
+            thread.join()
+
     def _loop(self):
-        db = self._db
-        while True:
-            batch = [self.q.get()]
-            while len(batch) < self.max_batch:
-                try:
-                    batch.append(self.q.get_nowait())
-                except queue.Empty:
+        try:
+            stopping = False
+            while not stopping:
+                job = self.q.get()
+                if job is None:
                     break
-            try:
-                # 先全部写进同一个事务并 commit，再唤醒等待方：
-                # 否则请求方拿到 mid 返回给客户端时数据还没落盘，紧接着的
-                # 「会话是否存在」查询会查不到（单测 test_conversation_roundtrip 抓到过）。
-                pending = []
-                for fn, future in batch:
+                batch = [job]
+                while len(batch) < self.max_batch:
                     try:
-                        pending.append((future, fn(db), None))
-                    except Exception as exc:  # noqa: BLE001
-                        pending.append((future, None, exc))
-                db.commit()
-            except Exception as exc:  # noqa: BLE001
+                        job = self.q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if job is None:
+                        stopping = True
+                        break
+                    batch.append(job)
+                self._write_batch(batch)
+        finally:
+            self._db.close()
+
+    def _write_batch(self, batch):
+        db = self._db
+        pending = []
+        try:
+            # 显式开启外层事务，避免 RELEASE 首个保存点时提前提交。
+            db.execute("BEGIN")
+            for fn, future, deadline in batch:
+                # 开始执行后，取消等待方不会取消正在执行的数据库操作。
+                if not future.set_running_or_notify_cancel():
+                    continue
+                if time.monotonic() >= deadline:
+                    future.set_exception(_WriteQueueTimeout())
+                    continue
+                db.execute("SAVEPOINT write_job")
                 try:
-                    db.rollback()
-                except Exception:  # noqa: BLE001
-                    pass
-                for _, future in batch:
-                    if not future.done():
-                        future.set_exception(exc)
-                continue
-            for future, value, error in pending:
-                if error is not None:
-                    future.set_exception(error)
+                    value = fn(db)
+                except Exception as exc:  # noqa: BLE001
+                    db.execute("ROLLBACK TO SAVEPOINT write_job")
+                    pending.append((future, None, exc))
                 else:
-                    future.set_result(value)
+                    pending.append((future, value, None))
+                db.execute("RELEASE SAVEPOINT write_job")
+            # 提交成功后才能通知等待方，保证紧随其后的查询能读到结果。
+            db.commit()
+        except Exception as exc:  # noqa: BLE001
+            try:
+                db.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            pending = []
+            for _, future, _ in batch:
+                if future.done():
+                    continue
+                if future.running() or future.set_running_or_notify_cancel():
+                    pending.append((future, None, exc))
+        finally:
+            # 取消的任务也要经过写线程清理，防止反复入队和取消堆积任务。
+            for _ in batch:
+                self._slots.release()
+        for future, value, error in pending:
+            if error is not None:
+                future.set_exception(error)
+            else:
+                future.set_result(value)
 
 
 _WRITER = None
@@ -141,10 +213,12 @@ def writer():
     global _WRITER
     path = str(DB)
     current = _WRITER
-    if current is not None and current.path == path:
+    if current is not None and current.path == path and not current._closed:
         return current
     with _WRITER_LOCK:
-        if _WRITER is None or _WRITER.path != path:
+        if _WRITER is None or _WRITER.path != path or _WRITER._closed:
+            if _WRITER is not None:
+                _WRITER.close()
             fresh = _BatchWriter(path)
             fresh.start()
             _WRITER = fresh
@@ -162,9 +236,28 @@ def _insert(db, cid, question, response_json, new_conversation):
 
 
 async def _persist(cid, question, response_json, new_conversation):
-    """写入走批量队列，事件循环只等一个 future。"""
-    future = writer().submit(lambda db: _insert(db, cid, question, response_json, new_conversation))
-    return await asyncio.wrap_future(future)
+    """限制排队时间，已执行的写入等待事务提交。"""
+    try:
+        worker = writer()
+        future = worker.submit(lambda db: _insert(db, cid, question, response_json, new_conversation))
+    except _WriteQueueUnavailable as exc:
+        raise HTTPException(503, str(exc), headers={"Retry-After": "1"}) from None
+
+    wrapped = asyncio.wrap_future(future)
+    try:
+        done, _ = await asyncio.wait((wrapped,), timeout=worker.queue_timeout)
+        if not done and future.cancel():
+            wrapped.cancel()
+            raise _WriteQueueTimeout()
+        return await wrapped
+    except asyncio.CancelledError:
+        future.cancel()
+        wrapped.cancel()
+        if not wrapped.cancelled():
+            wrapped.exception()
+        raise
+    except _WriteQueueTimeout:
+        raise HTTPException(503, "保存排队超时，请稍后重试。", headers={"Retry-After": "1"}) from None
 
 
 def _conversation_exists(cid):
@@ -208,13 +301,16 @@ async def lifespan(app):
         # 用 RERANK_POOL=10 显式开启（见 docs/rerank实验_2026-12-09.md）。
         app.state.reranker = candidate if candidate.ready() else None
     DB.parent.mkdir(parents=True, exist_ok=True)
-    writer()
-    with connect() as db:
-        db.executescript("""
-        CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-        CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id), question TEXT NOT NULL, response TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-        """)
-    yield
+    active_writer = writer()
+    try:
+        with connect() as db:
+            db.executescript("""
+            CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+            CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id), question TEXT NOT NULL, response TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+            """)
+        yield
+    finally:
+        await asyncio.to_thread(active_writer.close)
 
 
 app = FastAPI(title="孔子问答 · 第一期", lifespan=lifespan)

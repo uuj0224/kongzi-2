@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import threading
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
@@ -52,6 +53,44 @@ def test_conversation_roundtrip(client, monkeypatch):
     assert history[0]["updated_at"]
     assert "学习需要反复实践" in history[0]["preview"]
     assert "last_response" not in history[0]
+
+
+@pytest.mark.parametrize("capacity,queue_timeout,detail", [
+    (1, 5, "队列已满"),
+    (2, 0.05, "排队超时"),
+])
+def test_chat_write_queue_overload_and_recovery(client, monkeypatch, capacity, queue_timeout, detail):
+    stub(client, monkeypatch)
+    worker = main._BatchWriter(main.DB, capacity=capacity, queue_timeout=queue_timeout)
+    worker.start()
+    started = threading.Event()
+    release = threading.Event()
+
+    def block(db):
+        started.set()
+        if not release.wait(10):
+            raise TimeoutError("test did not release writer")
+
+    try:
+        running = worker.submit(block)
+        assert started.wait(5)
+        monkeypatch.setattr(main, "writer", lambda: worker)
+        response = client.post("/api/chat", json={"question": "如何学习？"})
+        assert response.status_code == 503
+        assert detail in response.json()["detail"]
+        assert response.headers["Retry-After"] == "1"
+        assert client.get("/api/conversations").json() == []
+        release.set()
+        running.result(timeout=5)
+        saved = client.post("/api/chat", json={"question": "如何交友？"})
+        assert saved.status_code == 200
+        history = client.get("/api/conversations").json()
+        assert len(history) == 1
+        assert history[0]["message_count"] == 1
+        assert history[0]["full_title"] == "如何交友？"
+    finally:
+        release.set()
+        worker.close()
 
 
 @pytest.mark.parametrize("ids,answer", [(["fake"], "杜撰的回答"), ([], "没有引用"), (["ly-01-001"], "杜撰出处 [fake]")])
