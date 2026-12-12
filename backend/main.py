@@ -285,7 +285,7 @@ def model_client(key):
 
 @asynccontextmanager
 async def lifespan(app):
-    passages = json.loads((ROOT / "data/passages.json").read_text())
+    passages = json.loads((ROOT / "data/passages.json").read_text(encoding="utf-8"))
     app.state.passages = passages
     app.state.by_id = {p["id"]: p for p in passages}
     app.state.comic_slots = asyncio.BoundedSemaphore(2)

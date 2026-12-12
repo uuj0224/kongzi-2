@@ -23,15 +23,15 @@ def chunks(text, limit=460):
 
 
 def build():
-    manifest = json.loads((ROOT / "data/sources.json").read_text())
+    manifest = json.loads((ROOT / "data/sources.json").read_text(encoding="utf-8"))
     sources = {x["file"]: x for x in manifest}
-    notes = json.loads((ROOT / "data/notes.json").read_text())
+    notes = json.loads((ROOT / "data/notes.json").read_text(encoding="utf-8"))
     rows = []
     def add(id, book, chapter, section, text, kind, source):
         rows.append(dict(id=id, book=book, chapter=chapter, section=section, text=text, kind=kind,
                          note=notes.get(id, ""), note_status="项目整理，待教师复核" if id in notes else "",
                          source_url=sources[source]["url"], source_commit=sources[source]["commit"]))
-    lunyu = json.loads((ROOT / "data/raw/lunyu.json").read_text())
+    lunyu = json.loads((ROOT / "data/raw/lunyu.json").read_text(encoding="utf-8"))
     assert len(lunyu) == 20
     for i, ch in enumerate(lunyu, 1):
         for j, paragraph in enumerate(ch["paragraphs"], 1):

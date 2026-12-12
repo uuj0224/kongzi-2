@@ -11,7 +11,7 @@ OUT = ROOT / 'artifacts'
 
 async def main():
     OUT.mkdir(exist_ok=True)
-    passage = json.loads((ROOT / 'data/passages.json').read_text())[0]
+    passage = json.loads((ROOT / 'data/passages.json').read_text(encoding="utf-8"))[0]
     histories = [
         {'id': str(i), 'title': '如何学习？', 'full_title': '如何学习？' + ('请结合生活解释，保留完整问题。' * 5 if i == 2 else ''),
          'updated_at': f'2026-11-0{i} 08:30:00', 'message_count': i,

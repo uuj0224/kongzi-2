@@ -137,7 +137,7 @@ def test_dense_ranking_and_stale_index(tmp_path):
 
 
 def test_corpus_integrity():
-    rows = json.loads((main.ROOT / "data/passages.json").read_text())
+    rows = json.loads((main.ROOT / "data/passages.json").read_text(encoding="utf-8"))
     assert len({p["id"] for p in rows}) == len(rows)
     assert len([p for p in rows if p["note"]]) >= 80
     assert all(p["source_commit"] in p["source_url"] for p in rows)
